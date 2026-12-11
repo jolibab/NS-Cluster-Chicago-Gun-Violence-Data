@@ -5,6 +5,9 @@ Gunshot victims: City of Chicago data portal (gumc-mgzr).
 Police stations: City of Chicago data portal (z8bn-74gv).
 """
 import io
+import json
+import os
+import tempfile
 import zipfile
 import urllib.parse
 import urllib.request
@@ -29,6 +32,8 @@ NS = {"kml": KML}
 RACE_LABELS = {"BLK": "Black", "WWH": "White Hispanic", "WBH": "Black Hispanic",
                "WHI": "White", "API": "Asian/Pacific Islander", "UNKNOWN": "Unknown"}
 SEX_LABELS = {"M": "Male", "F": "Female", "UNKNOWN": "Unknown"}
+BACKUP_CSV = os.path.join(tempfile.gettempdir(), "ns_victims_backup.csv")
+BACKUP_META = os.path.join(tempfile.gettempdir(), "ns_victims_backup.json")
 OFFICE = {"name": "Rincon Family Services, 3720 N Kedzie Ave",
           "lat": 41.948858096209, "lon": -87.707958124099}   # US Census geocoder
 
@@ -112,6 +117,28 @@ def load_victims(start, bbox):
     }
     df = pd.read_csv(f"{VICTIMS_URL}?{urllib.parse.urlencode(params)}",
                      parse_dates=["date", "updated"])
+    pulled_at, note = datetime.now(), None
+    complete = len(df) > 0 and (df["victimization_primary"] != "HOMICIDE").any()
+    if complete:
+        # Save a copy of every full pull, to fall back on if the city's data is incomplete later
+        try:
+            df.to_csv(BACKUP_CSV, index=False)
+            json.dump({"pulled_at": pulled_at.isoformat(), "start": start, "bbox": list(bbox)},
+                      open(BACKUP_META, "w"))
+        except OSError:
+            pass
+    else:
+        try:
+            meta = json.load(open(BACKUP_META))
+            if meta["start"] <= start and meta["bbox"] == list(bbox):
+                df = pd.read_csv(BACKUP_CSV, parse_dates=["date", "updated"])
+                df = df[df["date"] >= pd.Timestamp(start)]
+                pulled_at = datetime.fromisoformat(meta["pulled_at"])
+                note = "backup"
+            else:
+                note = "incomplete"
+        except (OSError, ValueError, KeyError):
+            note = "incomplete"
     df = df.dropna(subset=["latitude", "longitude"]).reset_index(drop=True)
     # HOMICIDE = victim died. Other values (BATTERY, ROBBERY, etc.) are the crime type
     # for a victim who survived, as of the city's last update.
@@ -120,7 +147,7 @@ def load_victims(start, bbox):
     df["Race"] = df["race"].map(RACE_LABELS).fillna(df["race"])
     df["Sex"] = df["sex"].map(SEX_LABELS).fillna(df["sex"])
     df["Age group"] = df["age"].fillna("UNKNOWN").str.title()
-    return df, datetime.now()
+    return df, pulled_at, note
 
 
 def haversine_m(lat1, lon1, lat2, lon2):
@@ -164,7 +191,7 @@ if st.sidebar.button("Refresh data now"):
     load_victims.clear()
 
 try:
-    victims, pulled_at = load_victims(start.isoformat(), bbox)
+    victims, pulled_at, data_note = load_victims(start.isoformat(), bbox)
 except Exception as e:
     st.error(f"Couldn't load victim data: {e}")
     st.stop()
@@ -190,6 +217,13 @@ revised = shoot[(shoot["date"] < cutoff) & (shoot["updated"] >= cutoff)].sort_va
 st.title("Northside Cluster: Gunshot Victims")
 latest = f"Latest incident in data: {shoot['date'].max():%b %d, %Y}." if len(shoot) else "No records for these filters."
 st.caption(f"Data pulled {pulled_at:%b %d, %Y %I:%M %p}. {latest}")
+if data_note == "backup":
+    st.warning(f"The city's data is incomplete right now (homicides only). Showing the last "
+               f"full copy, saved {pulled_at:%b %d, %Y %I:%M %p}. Cases since then may be missing.")
+elif data_note == "incomplete":
+    st.warning("The city's data is returning homicides only right now, with no non-fatal "
+               "shootings, and there's no saved full copy yet. Counts below are incomplete. "
+               "Click 'Refresh data now' in a few hours.")
 
 if new.empty:
     st.success(f"No new gunshot victims in the service area in the last {new_days} days.")
