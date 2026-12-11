@@ -1,4 +1,3 @@
-
 """Northside Cluster gunshot victim tracker (Streamlit).
 
 Service area, convener organizations: from the Northside Cluster My Maps.
@@ -154,7 +153,7 @@ area_names = [b["name"] for b in boundaries]
 # ---------------- Sidebar ----------------
 st.sidebar.header("Filters")
 start = st.sidebar.date_input("Show victims since", date(date.today().year, 1, 1))
-new_days = st.sidebar.slider("Count as 'new' if published in the last N days", 1, 30, 7)
+new_days = st.sidebar.slider("Count as 'new' if it happened in the last N days", 1, 30, 7)
 areas = st.sidebar.multiselect("Service areas (from the cluster map)", area_names,
                                default=area_names)
 near_m = st.sidebar.slider("'Near a convener' distance (meters, ~200 m = 1 block)",
@@ -179,10 +178,11 @@ shoot = victims[victims["Service area"].isin(areas)].reset_index(drop=True)
 add_nearest(shoot, conveners, "convener")
 add_nearest(shoot, police, "police station")
 
-# "new" uses the date the record was published/updated, since the city posts with a lag
+# "new" = the shooting happened in the last N days.
+# The city also edits old records often, so those are listed separately, not as new.
 cutoff = pd.Timestamp(datetime.now() - timedelta(days=new_days))
-shoot["is_new"] = (shoot["updated"] >= cutoff) | (shoot["date"] >= cutoff)
-new = shoot[shoot["is_new"]].sort_values("date", ascending=False)
+new = shoot[shoot["date"] >= cutoff].sort_values("date", ascending=False)
+revised = shoot[(shoot["date"] < cutoff) & (shoot["updated"] >= cutoff)].sort_values("updated", ascending=False)
 
 # ---------------- Header + alert ----------------
 st.title("Northside Cluster: Gunshot Victims")
@@ -256,6 +256,13 @@ if new.empty:
     st.write("None.")
 else:
     st.dataframe(new[list(show_cols)].rename(columns=show_cols), hide_index=True, width="stretch")
+
+with st.expander(f"Older cases the city updated in the last {new_days} days ({len(revised)})"):
+    st.caption("These happened earlier but the city changed the record recently. "
+               "Most are minor corrections. Check the Outcome column for cases that changed to Fatal.")
+    if len(revised):
+        cols = {"updated": "City updated", **show_cols}
+        st.dataframe(revised[list(cols)].rename(columns=cols), hide_index=True, width="stretch")
 
 left, right = st.columns(2)
 with left:
