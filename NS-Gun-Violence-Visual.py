@@ -215,6 +215,8 @@ revised = shoot[(shoot["date"] < cutoff) & (shoot["updated"] >= cutoff)].sort_va
 
 # ---------------- Header + alert ----------------
 st.title("Northside Cluster: Gunshot Victims")
+st.markdown("Data: [City of Chicago, Violence Reduction - Victims of Homicides and Non-Fatal Shootings]"
+            "(https://data.cityofchicago.org/Public-Safety/Violence-Reduction-Victims-of-Homicides-and-Non-Fa/gumc-mgzr)")
 latest = f"Latest incident in data: {shoot['date'].max():%b %d, %Y}." if len(shoot) else "No records for these filters."
 st.caption(f"Data pulled {pulled_at:%b %d, %Y %I:%M %p}. {latest}")
 if data_note == "backup":
