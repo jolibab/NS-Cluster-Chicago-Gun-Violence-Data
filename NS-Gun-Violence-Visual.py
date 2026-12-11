@@ -15,7 +15,7 @@ import folium
 import numpy as np
 import pandas as pd
 import streamlit as st
-from folium.plugins import HeatMap
+from folium.plugins import BeautifyIcon, HeatMap
 from matplotlib.path import Path
 from streamlit_folium import st_folium
 
@@ -29,6 +29,8 @@ NS = {"kml": KML}
 RACE_LABELS = {"BLK": "Black", "WWH": "White Hispanic", "WBH": "Black Hispanic",
                "WHI": "White", "API": "Asian/Pacific Islander", "UNKNOWN": "Unknown"}
 SEX_LABELS = {"M": "Male", "F": "Female", "UNKNOWN": "Unknown"}
+OFFICE = {"name": "Rincon Family Services, 3720 N Kedzie Ave",
+          "lat": 41.948858096209, "lon": -87.707958124099}   # US Census geocoder
 
 st.set_page_config(page_title="Northside Cluster Gunshot Tracker", layout="wide")
 
@@ -195,7 +197,7 @@ else:
     near_new = int((new["Meters to convener"] <= near_m).sum())
     st.error(f"**{len(new)} new gunshot victim(s)** in the last {new_days} days "
              f"({int(new['fatal'].sum())} fatal, {near_new} within {near_m} m of a convener). "
-             "New cases are red pins on the map.")
+             "They're at the top of the list below.")
 
 c1, c2, c3, c4 = st.columns(4)
 c1.metric(f"Victims since {start:%b %d}", len(shoot))
@@ -203,9 +205,34 @@ c2.metric("Fatal", int(shoot["fatal"].sum()))
 c3.metric("Survived", int((~shoot["fatal"]).sum()))
 c4.metric(f"New (last {new_days} days)", len(new))
 
+# ---------------- Most recent cases (click a row to find it on the map) ----------------
+show_cols = {"date": "Date", "block": "Block", "Service area": "Service area",
+             "Outcome": "Outcome", "Age group": "Age group", "Sex": "Sex", "Race": "Race",
+             "Nearest convener": "Nearest convener", "Meters to convener": "Meters to convener",
+             "Nearest police station": "Nearest police station",
+             "Meters to police station": "Meters to police station"}
+
+st.subheader("10 most recent cases")
+st.caption("Click a row to zoom to that case on the map. Numbers match the pins.")
+recent = shoot.sort_values("date", ascending=False).head(max(10, len(new))).reset_index(drop=True)
+recent.insert(0, "#", range(1, len(recent) + 1))
+selected = None
+if recent.empty:
+    st.write("None.")
+else:
+    event = st.dataframe(recent[["#"] + list(show_cols)].rename(columns=show_cols),
+                         hide_index=True, width="stretch", key="recent_table",
+                         on_select="rerun", selection_mode="single-row")
+    rows = event.selection.rows if event is not None else []
+    if rows:
+        selected = int(rows[0])
+
 # ---------------- Map ----------------
-m = folium.Map(location=[all_xy[:, 1].mean(), all_xy[:, 0].mean()], zoom_start=12,
-               tiles="OpenStreetMap")
+if selected is not None:
+    center, zoom = [recent.loc[selected, "latitude"], recent.loc[selected, "longitude"]], 16
+else:
+    center, zoom = [all_xy[:, 1].mean(), all_xy[:, 0].mean()], 12
+m = folium.Map(location=center, zoom_start=zoom, tiles="OpenStreetMap")
 if len(shoot):
     HeatMap(shoot[["latitude", "longitude"]].values.tolist(), radius=14, blur=18,
             name="Heatmap").add_to(m)
@@ -229,34 +256,34 @@ for _, p in police.iterrows():
                   tooltip=f"CPD {p['Name']}, {p['address']}").add_to(fg_p)
 fg_p.add_to(m)
 
-if not new.empty:
-    fg_new = folium.FeatureGroup(name="New cases")
-    for _, s in new.iterrows():
-        folium.Marker(
-            [s["latitude"], s["longitude"]],
-            icon=folium.Icon(color="red", icon="exclamation-sign"),
-            tooltip=(f"{s['date']:%b %d, %I:%M %p} | {s['block']} | {s['Outcome']} | "
-                     f"{s['Age group']} {s['Sex']} | "
-                     f"{s['Meters to convener']} m from {s['Nearest convener']}"),
-        ).add_to(fg_new)
-    fg_new.add_to(m)
+folium.Marker([OFFICE["lat"], OFFICE["lon"]], tooltip=OFFICE["name"],
+              icon=folium.Icon(color="green", icon="home")).add_to(m)
+
+fg_r = folium.FeatureGroup(name="Most recent cases")
+for i, s in recent.iterrows():
+    info = (f"<b>#{s['#']} {s['date']:%b %d, %Y %I:%M %p}</b><br>{s['block']}<br>"
+            f"{s['Service area']} | {s['Outcome']}<br>{s['Age group']} {s['Sex']}, {s['Race']}<br>"
+            f"{s['Meters to convener']} m from {s['Nearest convener']}<br>"
+            f"Police: {s['Nearest police station']}")
+    is_sel = i == selected
+    color = "#000000" if is_sel else ("#c62828" if s["fatal"] else "#ef6c00")
+    folium.Marker(
+        [s["latitude"], s["longitude"]],
+        icon=BeautifyIcon(icon_shape="marker", number=int(s["#"]), border_color=color,
+                          text_color=color, border_width=3 if is_sel else 2),
+        tooltip=f"#{s['#']} {s['date']:%b %d} | {s['block']} | {s['Outcome']}",
+        popup=folium.Popup(info, max_width=260, show=is_sel),
+        z_index_offset=1000 if is_sel else 0,
+    ).add_to(fg_r)
+fg_r.add_to(m)
 
 folium.LayerControl(collapsed=True).add_to(m)
-st_folium(m, height=620, use_container_width=True, returned_objects=[])
+st_folium(m, height=620, use_container_width=True, returned_objects=[],
+          key=f"map_{selected}")
+st.caption("Pins: red = fatal, orange = survived, black = selected case. "
+           "Green house = Rincon (3720 N Kedzie). Green dots = conveners. Blue stars = police stations.")
 
 # ---------------- Tables + charts ----------------
-show_cols = {"date": "Date", "block": "Block", "Service area": "Service area",
-             "Outcome": "Outcome", "Age group": "Age group", "Sex": "Sex", "Race": "Race",
-             "Nearest convener": "Nearest convener", "Meters to convener": "Meters to convener",
-             "Nearest police station": "Nearest police station",
-             "Meters to police station": "Meters to police station"}
-
-st.subheader("10 most recent cases")
-recent = shoot.sort_values("date", ascending=False).head(10)
-if recent.empty:
-    st.write("None.")
-else:
-    st.dataframe(recent[list(show_cols)].rename(columns=show_cols), hide_index=True, width="stretch")
 
 with st.expander(f"Older cases the city updated in the last {new_days} days ({len(revised)})"):
     st.caption("These happened earlier but the city changed the record recently. "
