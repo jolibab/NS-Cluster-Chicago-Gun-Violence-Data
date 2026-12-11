@@ -251,11 +251,12 @@ show_cols = {"date": "Date", "block": "Block", "Service area": "Service area",
              "Nearest police station": "Nearest police station",
              "Meters to police station": "Meters to police station"}
 
-st.subheader(f"New cases (last {new_days} days)")
-if new.empty:
+st.subheader("10 most recent cases")
+recent = shoot.sort_values("date", ascending=False).head(10)
+if recent.empty:
     st.write("None.")
 else:
-    st.dataframe(new[list(show_cols)].rename(columns=show_cols), hide_index=True, width="stretch")
+    st.dataframe(recent[list(show_cols)].rename(columns=show_cols), hide_index=True, width="stretch")
 
 with st.expander(f"Older cases the city updated in the last {new_days} days ({len(revised)})"):
     st.caption("These happened earlier but the city changed the record recently. "
