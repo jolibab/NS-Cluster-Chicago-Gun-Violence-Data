@@ -446,39 +446,61 @@ if hist is not None:
                      tooltip=["Where:N", "Label:N", "Total:Q", "Index:Q"]))
     rule100 = alt.Chart(pd.DataFrame({"y": [100]})).mark_rule(strokeDash=[4, 4], color="#666").encode(y="y:Q")
 
+    # Straight-line trend for each period: before the program, and since it started.
+    # In full-year mode the current (unfinished) year is left out of the trend.
+    post_years = [y for y in years if y >= PROGRAM_START and (same_period or y < today.year)]
+    periods = [(f"Before ({pre_years[0]}-{pre_years[-1]})", pre_years),
+               (f"Since program ({post_years[0]}-{post_years[-1]})", post_years)]
+    fits, slope_rows = [], []
+    for where in ["Northside Cluster", "Rest of Chicago"]:
+        c = counts[counts["Where"] == where].set_index("Year")
+        for period, ys in periods:
+            if len(ys) < 2:
+                continue
+            per_year, icpt = np.polyfit(ys, c.loc[ys, "Total"], 1)
+            idx_per_year, idx_icpt = np.polyfit(ys, c.loc[ys, "Index"], 1)
+            slope_rows.append({"Area": where, "Period": period,
+                               "Change in victims per year": f"{per_year:+.0f}",
+                               "Change per year, % of baseline": f"{idx_per_year:+.1f}%"})
+            for y in (ys[0], ys[-1]):
+                fits.append({"Where": where, "Period": period, "Label": labels[y],
+                             "Fit": per_year * y + icpt, "Index fit": idx_per_year * y + idx_icpt})
+    fits = pd.DataFrame(fits)
+
+    trend_x = alt.X("Label:O", sort=order)
+    bar_trend = (alt.Chart(fits[fits["Where"] == "Northside Cluster"])
+                 .mark_line(color="#212121", strokeDash=[2, 3], strokeWidth=2.5)
+                 .encode(x=trend_x, y="Fit:Q", detail="Period:N"))
+    line_trend = (alt.Chart(fits).mark_line(strokeDash=[2, 3], strokeWidth=2, opacity=0.8)
+                  .encode(x=trend_x, y="Index fit:Q", detail="Period:N",
+                          color=alt.Color("Where:N", legend=None, scale=alt.Scale(
+                              domain=["Northside Cluster", "Rest of Chicago"],
+                              range=["#1565c0", "#9e9e9e"]))))
+
     t1, t2 = st.columns(2)
     with t1:
-        st.caption("Northside Cluster, fatal and non-fatal")
-        st.altair_chart(alt.layer(program_band, bars, program_text), width="stretch")
+        st.caption("Northside Cluster, fatal and non-fatal, with the trend before and since the program")
+        st.altair_chart(alt.layer(program_band, bars, bar_trend, program_text), width="stretch")
     with t2:
-        st.caption("Cluster vs. rest of Chicago (100 = pre-program average)")
-        st.altair_chart(alt.layer(program_band, rule100, lines, program_text), width="stretch")
+        st.caption(f"Cluster and rest of Chicago, each indexed to its own "
+                   f"{pre_years[0]}-{pre_years[-1]} average (=100)")
+        st.altair_chart(alt.layer(program_band, rule100, lines, line_trend, program_text),
+                        width="stretch")
 
-    pre_c = counts[(counts["Where"] == "Northside Cluster") & counts["Year"].isin(pre_years)]["Total"].mean()
-    pre_r = counts[(counts["Where"] == "Rest of Chicago") & counts["Year"].isin(pre_years)]["Total"].mean()
-    post = counts[counts["Year"].between(PROGRAM_START, today.year - (0 if same_period else 1))]
-    post_c = post[post["Where"] == "Northside Cluster"]["Total"].mean()
-    post_r = post[post["Where"] == "Rest of Chicago"]["Total"].mean()
-    if pre_c and pre_r and not np.isnan(post_c):
-        ch_c, ch_r = (post_c / pre_c - 1) * 100, (post_r / pre_r - 1) * 100
-        st.markdown(f"**Average per year, {PROGRAM_START} on vs. {pre_years[0]}-{pre_years[-1]}:** "
-                    f"Northside Cluster {ch_c:+.0f}%, rest of Chicago {ch_r:+.0f}%. "
-                    + ("About the same change as the rest of the city." if abs(ch_c - ch_r) < 5 else
-                       "The cluster fell more than the rest of the city." if ch_c < ch_r else
-                       "The cluster fell less than the rest of the city."))
+    st.markdown("**Trend per year, before and since the conveners program**")
+    st.dataframe(pd.DataFrame(slope_rows), hide_index=True, width="stretch")
 
     table = counts[counts["Where"] == "Northside Cluster"][["Label", "Fatal", "Non-fatal", "Total"]]
     rest = counts[counts["Where"] == "Rest of Chicago"].set_index("Label")["Total"]
     table = table.assign(**{"Rest of Chicago": table["Label"].map(rest)}).rename(columns={"Label": "Year"})
     st.dataframe(table, hide_index=True, width="stretch")
-    st.caption("Dashed line = conveners program start (Jan 2024). This shows timing, not cause: "
-               "shootings dropped across Chicago in 2024-25, which is why the rest of the city is "
-               "shown for comparison. Counts are victims, not incidents, and aren't adjusted for "
-               "population. Small yearly numbers in one cluster swing a lot by chance. "
-               + ("Every year is cut to the same Jan 1 to today window so this year compares fairly. "
-                  "The city's 1-2 day lag makes this year's count slightly low."
+    st.caption(f"Dashed green line = conveners program start (Jan {PROGRAM_START}). Dotted lines = "
+               "straight-line trend for each period. '% of baseline' is the yearly change as a "
+               f"share of that area's {pre_years[0]}-{pre_years[-1]} average, so the cluster and "
+               "the city can be compared directly. Counts are gunshot victims, fatal and non-fatal. "
+               + (f"Every year covers the same Jan 1 to {today:%b %d} window."
                   if same_period else
-                  f"{today.year} is only partly over, so its bar will keep growing."))
+                  f"{today.year} is only partly over, so it's left out of the trend."))
 
 st.subheader("Who the victims are")
 a1, a2, a3 = st.columns(3)
