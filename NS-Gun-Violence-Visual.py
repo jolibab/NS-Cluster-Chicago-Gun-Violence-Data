@@ -612,7 +612,8 @@ with list_col:
         rec = pd.DataFrame({"Date": rec["Date"], "Block": rec["Block"], "Area": rec["Area"],
                             "Outcome": rec["Outcome"],
                             "Victim": rec["Age"] + ", " + rec["Sex"] + ", " + rec["Race"],
-                            "Convener": rec["Convener"] + " (" + rec["Conv m"].astype(str) + " m)"})
+                            "Convener": rec["Convener"] + " (" + rec["Conv m"].astype(str) + " m)",
+                            "Police": rec["Police"] + " (" + rec["Police m"].astype(str) + " m)"})
         rec.insert(0, "#", range(1, len(recent) + 1))
         pick = st.pills(t("zoom_to"), [str(n) for n in rec["#"]], key="case_pick")
         selected = int(pick) - 1 if pick else None
