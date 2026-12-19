@@ -48,7 +48,8 @@ CREAM = "#FBF6E1"
 FATAL = "#A63D32"        # muted brick red, kept so "fatal" still reads as fatal
 GREY = "#9E9E9E"
 
-st.set_page_config(page_title="Northside Cluster Gunshot Tracker", layout="wide")
+st.set_page_config(page_title="Northside Cluster Gunshot Tracker", layout="wide",
+                   initial_sidebar_state="collapsed")   # filters hidden until opened
 
 # ---------------- Translations ----------------
 TEXT = {
@@ -62,6 +63,7 @@ TEXT = {
         "map_error": "Couldn't load map data: {e}",
         "victim_error": "Couldn't load victim data: {e}",
         "filters": "Filters",
+        "filters_tab": "FILTERS",
         "since": "Show victims since",
         "new_days": "Count as 'new' if it happened in the last N days",
         "areas": "Service areas (from the cluster map)",
@@ -147,6 +149,7 @@ TEXT = {
         "map_error": "No se pudieron cargar los datos del mapa: {e}",
         "victim_error": "No se pudieron cargar los datos de víctimas: {e}",
         "filters": "Filtros",
+        "filters_tab": "FILTROS",
         "since": "Mostrar víctimas desde",
         "new_days": "Contar como 'nuevo' si ocurrió en los últimos N días",
         "areas": "Áreas de servicio (del mapa del cluster)",
@@ -394,9 +397,18 @@ def add_nearest(df, places, label):
 
 
 # ---------------- Language + look ----------------
-lang_choice = st.segmented_control("Language / Idioma", ["English", "Español"],
-                                   default="English", key="lang",
-                                   label_visibility="collapsed")
+head_col, lang_col = st.columns([4, 1], vertical_alignment="center")
+with lang_col:
+    def keep_one_language():
+        # Clicking the selected button again would leave neither selected; keep the last one
+        if st.session_state["lang"] is None:
+            st.session_state["lang"] = st.session_state.get("lang_last", "English")
+        st.session_state["lang_last"] = st.session_state["lang"]
+
+    lang_choice = st.segmented_control("Language / Idioma", ["English", "Español"],
+                                       default="English", key="lang",
+                                       on_change=keep_one_language,
+                                       label_visibility="collapsed")
 LANG = "es" if lang_choice == "Español" else "en"
 
 
@@ -426,13 +438,30 @@ def fmt_utc(iso):
 st.markdown(f"""
 <style>
   h1, h2, h3 {{ color: {DARK_GREEN} !important; }}
-  .rincon-head {{ display:flex; align-items:center; gap:14px; padding:6px 0 10px 0;
+  /* Compact layout: less empty space so the map and list show higher on the page */
+  .block-container {{ padding-top: 3.4rem !important; padding-bottom: 1rem !important; }}
+  [data-testid="stMainBlockContainer"] [data-testid="stVerticalBlock"] {{ gap: 0.8rem; }}
+  [data-testid="stMetricValue"] {{ font-size: 2rem !important; }}
+  [data-testid="stAlert"] > div {{ padding: 0.65rem 1rem !important; }}
+  h3 {{ padding-top: 0.9rem !important; padding-bottom: 0.2rem !important; }}
+  /* Green strip on the left edge that opens the filters */
+  [data-testid="stExpandSidebarButton"] {{
+      position: fixed !important; left: 0; top: 0; width: 34px; height: 100vh;
+      background: {GREEN} !important; color: #fff !important; border-radius: 0 !important;
+      z-index: 999990; display: flex; flex-direction: column; align-items: center;
+      justify-content: flex-start; padding-top: 18px; gap: 14px; cursor: pointer; }}
+  [data-testid="stExpandSidebarButton"]:hover {{ background: {DARK_GREEN} !important; }}
+  [data-testid="stExpandSidebarButton"] svg, [data-testid="stExpandSidebarButton"] span {{ color: #fff !important; fill: #fff !important; }}
+  [data-testid="stExpandSidebarButton"]::after {{
+      content: "{t('filters_tab')}"; writing-mode: vertical-rl; transform: rotate(180deg);
+      font-weight: 600; letter-spacing: 0.08em; font-size: 0.85rem; color: #fff; }}
+  .rincon-head {{ display:flex; align-items:center; gap:14px; padding:2px 0 6px 0;
                   border-bottom:4px solid {GOLD}; margin-bottom:0; }}
   .rincon-sun {{ width:46px; height:23px; border-radius:46px 46px 0 0;
                  background:{GOLD}; box-shadow: 0 -4px 0 0 {TAN} inset; flex:none; }}
-  .rincon-title {{ font-size:2rem; font-weight:700; color:{DARK_GREEN}; line-height:1.15; }}
-  .rincon-banner {{ background:{PALE_YELLOW}; color:{DARK_GREEN}; padding:10px 16px;
-                    font-size:1.02rem; margin:0 0 14px 0; border-radius:0 0 6px 6px; }}
+  .rincon-title {{ font-size:1.75rem; font-weight:700; color:{DARK_GREEN}; line-height:1.15; }}
+  .rincon-banner {{ background:{PALE_YELLOW}; color:{DARK_GREEN}; padding:8px 14px;
+                    font-size:1rem; margin:-6px 0 6px 0; border-radius:0 0 6px 6px; }}
   [data-testid="stSidebar"] h2 {{ color:{DARK_GREEN} !important; }}
   [data-testid="stMetricValue"] {{ color:{GREEN}; }}
   [data-testid="stExpander"] summary {{ background:{CREAM}; }}
@@ -448,10 +477,11 @@ st.markdown(f"""
   .ns-table tr.new td {{ background:#FFF9DB; }}
   .ns-table tr.sel td {{ background:{PALE_YELLOW}; font-weight:600; box-shadow: inset 0 2px 0 {GOLD}, inset 0 -2px 0 {GOLD}; }}
 </style>
-<div class="rincon-head"><div class="rincon-sun"></div>
-  <div class="rincon-title">{html.escape(t("title"))}</div></div>
-<div class="rincon-banner">{t("banner")}</div>
 """, unsafe_allow_html=True)
+with head_col:
+    st.markdown(f'''<div class="rincon-head"><div class="rincon-sun"></div>
+      <div class="rincon-title">{html.escape(t("title"))}</div></div>''', unsafe_allow_html=True)
+st.markdown(f'<div class="rincon-banner">{t("banner")}</div>', unsafe_allow_html=True)
 
 
 def table(df, key, search=False, max_height=None, highlight=None, shade=()):
@@ -572,10 +602,9 @@ new = shoot[shoot["date"] >= cutoff].sort_values("date", ascending=False)
 revised = shoot[(shoot["date"] < cutoff) & (shoot["updated"] >= cutoff)].sort_values("updated", ascending=False)
 
 # ---------------- Data status + alert ----------------
-st.markdown(t("data_link"))
 latest = t("latest", d=fmt_date(shoot["date"].max())) if len(shoot) else t("no_records")
 archive_note = " " + t("archive_saved", d=fmt_utc(status["archive_at"])) if status["archive_at"] else ""
-st.caption(f"{t('pulled', d=fmt_date(pulled_at, True))} {latest}{archive_note}")
+st.caption(f"{t('data_link')} · {t('pulled', d=fmt_date(pulled_at, True))} {latest}{archive_note}")
 
 if status["live_error"]:
     frm = t("from", d=fmt_utc(status["archive_at"])) if status["archive_at"] else ""
@@ -615,7 +644,8 @@ with list_col:
                             "Convener": rec["Convener"] + " (" + rec["Conv m"].astype(str) + " m)",
                             "Police": rec["Police"] + " (" + rec["Police m"].astype(str) + " m)"})
         rec.insert(0, "#", range(1, len(recent) + 1))
-        pick = st.pills(t("zoom_to"), [str(n) for n in rec["#"]], key="case_pick")
+        pick = st.pills(t("zoom_to"), [str(n) for n in rec["#"]], key="case_pick",
+                       label_visibility="collapsed")
         selected = int(pick) - 1 if pick else None
         last10 = recent["date"] >= pd.Timestamp(now_chicago() - timedelta(days=10))
         table(rec, key="recent_table", highlight=selected, max_height=520,
