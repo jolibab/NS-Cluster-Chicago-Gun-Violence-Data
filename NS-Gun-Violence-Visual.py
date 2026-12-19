@@ -1,19 +1,19 @@
 """Northside Cluster gunshot victim tracker (Streamlit).
 
 Service area, convener organizations: from the Northside Cluster My Maps.
-Gunshot victims: City of Chicago data portal (gumc-mgzr).
+Gunshot victims: City of Chicago data portal (gumc-mgzr), merged with a saved archive
+(data/victims_archive.csv) that a daily GitHub Action keeps up to date. See victims_store.py.
 Police stations: City of Chicago data portal (z8bn-74gv).
 """
 import io
-import json
-import os
-import tempfile
 import zipfile
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
-from datetime import date, datetime, timedelta
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
+import altair as alt
 import folium
 import numpy as np
 import pandas as pd
@@ -22,22 +22,28 @@ from folium.plugins import BeautifyIcon, HeatMap
 from matplotlib.path import Path
 from streamlit_folium import st_folium
 
+from victims_store import VICTIMS_URL, fetch, load_archive, merge, read_city_csv
+
 # ---------------- Settings ----------------
 MAP_ID = "17x3C7yFn4V9Cz57ZE00wiW3zzzaERNM"        # Northside Cluster My Maps
 CONVENER_LAYER = "Convener Organizations"          # layer name on the map
-VICTIMS_URL = "https://data.cityofchicago.org/resource/gumc-mgzr.csv"
 POLICE_URL = "https://data.cityofchicago.org/resource/z8bn-74gv.csv"
 KML = "http://www.opengis.net/kml/2.2"
 NS = {"kml": KML}
 RACE_LABELS = {"BLK": "Black", "WWH": "White Hispanic", "WBH": "Black Hispanic",
                "WHI": "White", "API": "Asian/Pacific Islander", "UNKNOWN": "Unknown"}
 SEX_LABELS = {"M": "Male", "F": "Female", "UNKNOWN": "Unknown"}
-BACKUP_CSV = os.path.join(tempfile.gettempdir(), "ns_victims_backup.csv")
-BACKUP_META = os.path.join(tempfile.gettempdir(), "ns_victims_backup.json")
+CHICAGO = ZoneInfo("America/Chicago")   # Streamlit Cloud runs on UTC; city data is Chicago time
+HISTORY_YEARS = 5      # full years shown before the current one
+PROGRAM_START = 2024   # conveners program started Jan 1, 2024
 OFFICE = {"name": "Rincon Family Services, 3720 N Kedzie Ave",
           "lat": 41.948858096209, "lon": -87.707958124099}   # US Census geocoder
 
 st.set_page_config(page_title="Northside Cluster Gunshot Tracker", layout="wide")
+
+
+def now_chicago():
+    return datetime.now(CHICAGO).replace(tzinfo=None)
 
 
 # ---------------- Data loading ----------------
@@ -94,7 +100,7 @@ def load_map(map_id):
 @st.cache_data(ttl=7 * 24 * 3600, show_spinner="Loading police stations...")
 def load_police():
     params = {"$select": "district, district_name, address, latitude, longitude"}
-    df = pd.read_csv(f"{POLICE_URL}?{urllib.parse.urlencode(params)}", dtype={"district": str})
+    df = read_city_csv(f"{POLICE_URL}?{urllib.parse.urlencode(params)}", dtype={"district": str})
     df = df[df["district"].str.strip().str.isdigit()].reset_index(drop=True)  # drop Headquarters
     df["Name"] = "District " + df["district"].str.strip() + " (" + df["district_name"] + ")"
     df["address"] = df["address"].str.strip()
@@ -103,42 +109,35 @@ def load_police():
 
 @st.cache_data(ttl=3600, show_spinner="Pulling city violence data...")
 def load_victims(start, bbox):
-    """Gunshot victims inside the map's bounding box. Exact service-area filter happens after."""
+    """Gunshot victims inside the map's bounding box: live city data merged with the saved archive.
+
+    Returns (df, pulled_at, status). status keys:
+      live_error  - why the live pull failed (None if it worked)
+      filled      - cases the live data was missing that came from the archive
+      archive_at  - when the daily job last saved the archive (UTC ISO string or None)
+    """
     west, south, east, north = bbox
-    params = {
-        # victim names are left out on purpose
-        "$select": "unique_id, case_number, date, block, victimization_primary, community_area, "
-                   "age, sex, race, latitude, longitude, updated",
-        "$where": f"date >= '{start}T00:00:00' AND gunshot_injury_i = 'YES' "
-                  f"AND latitude BETWEEN {south} AND {north} "
-                  f"AND longitude BETWEEN {west} AND {east}",
-        "$order": "date ASC",
-        "$limit": 50000,
-    }
-    df = pd.read_csv(f"{VICTIMS_URL}?{urllib.parse.urlencode(params)}",
-                     parse_dates=["date", "updated"])
-    pulled_at, note = datetime.now(), None
-    complete = len(df) > 0 and (df["victimization_primary"] != "HOMICIDE").any()
-    if complete:
-        # Save a copy of every full pull, to fall back on if the city's data is incomplete later
-        try:
-            df.to_csv(BACKUP_CSV, index=False)
-            json.dump({"pulled_at": pulled_at.isoformat(), "start": start, "bbox": list(bbox)},
-                      open(BACKUP_META, "w"))
-        except OSError:
-            pass
+    archive, info = load_archive()
+    if archive is not None:
+        archive = archive[archive["latitude"].between(south, north)
+                          & archive["longitude"].between(west, east)
+                          & (archive["date"] >= pd.Timestamp(start))]
+    status = {"live_error": None, "filled": 0,
+              "archive_at": info.get("saved_at_utc") if info else None}
+
+    try:
+        live = fetch(start, bbox)
+    except Exception as e:
+        live, status["live_error"] = None, str(e)
+
+    if live is not None:
+        df, status["filled"] = merge(archive, live, start)
+    elif archive is not None and len(archive):
+        df = archive.copy()
     else:
-        try:
-            meta = json.load(open(BACKUP_META))
-            if meta["start"] <= start and meta["bbox"] == list(bbox):
-                df = pd.read_csv(BACKUP_CSV, parse_dates=["date", "updated"])
-                df = df[df["date"] >= pd.Timestamp(start)]
-                pulled_at = datetime.fromisoformat(meta["pulled_at"])
-                note = "backup"
-            else:
-                note = "incomplete"
-        except (OSError, ValueError, KeyError):
-            note = "incomplete"
+        raise RuntimeError(f"The city's data couldn't be reached ({status['live_error']}) "
+                           "and there's no saved archive yet.")
+
     df = df.dropna(subset=["latitude", "longitude"]).reset_index(drop=True)
     # HOMICIDE = victim died. Other values (BATTERY, ROBBERY, etc.) are the crime type
     # for a victim who survived, as of the city's last update.
@@ -147,7 +146,23 @@ def load_victims(start, bbox):
     df["Race"] = df["race"].map(RACE_LABELS).fillna(df["race"])
     df["Sex"] = df["sex"].map(SEX_LABELS).fillna(df["sex"])
     df["Age group"] = df["age"].fillna("UNKNOWN").str.title()
-    return df, pulled_at, note
+    return df, now_chicago(), status
+
+
+@st.cache_data(ttl=24 * 3600, show_spinner="Loading 5-year history...")
+def load_history(first_year):
+    """Citywide gunshot victims since Jan 1 of first_year: just date, outcome and location.
+
+    Citywide so the cluster can be compared with the rest of Chicago. About 20k rows.
+    """
+    params = {"$select": "date, victimization_primary, latitude, longitude",
+              "$where": f"date >= '{first_year}-01-01T00:00:00' AND gunshot_injury_i = 'YES' "
+                        "AND latitude IS NOT NULL",
+              "$limit": 50000}
+    df = read_city_csv(f"{VICTIMS_URL}?{urllib.parse.urlencode(params)}", parse_dates=["date"])
+    if len(df) >= 50000:
+        raise ValueError("History pull hit the 50,000-row limit, so some years are cut off.")
+    return df
 
 
 def haversine_m(lat1, lon1, lat2, lon2):
@@ -167,6 +182,11 @@ def add_nearest(df, places, label):
         df[f"Nearest {label}"], df[f"Meters to {label}"] = "", 0
 
 
+def fmt_utc(iso):
+    """'2026-12-18T11:20:03+00:00' -> 'Dec 18, 2026 05:20 AM' in Chicago time."""
+    return datetime.fromisoformat(iso).astimezone(CHICAGO).strftime("%b %d, %Y %I:%M %p")
+
+
 # ---------------- Load ----------------
 try:
     boundaries, conveners = load_map(MAP_ID)
@@ -181,7 +201,8 @@ area_names = [b["name"] for b in boundaries]
 
 # ---------------- Sidebar ----------------
 st.sidebar.header("Filters")
-start = st.sidebar.date_input("Show victims since", date(date.today().year, 1, 1))
+today = now_chicago().date()
+start = st.sidebar.date_input("Show victims since", today.replace(month=1, day=1))
 new_days = st.sidebar.slider("Count as 'new' if it happened in the last N days", 1, 30, 7)
 areas = st.sidebar.multiselect("Service areas (from the cluster map)", area_names,
                                default=area_names)
@@ -191,7 +212,7 @@ if st.sidebar.button("Refresh data now"):
     load_victims.clear()
 
 try:
-    victims, pulled_at, data_note = load_victims(start.isoformat(), bbox)
+    victims, pulled_at, status = load_victims(start.isoformat(), bbox)
 except Exception as e:
     st.error(f"Couldn't load victim data: {e}")
     st.stop()
@@ -209,7 +230,7 @@ add_nearest(shoot, police, "police station")
 
 # "new" = the shooting happened in the last N days.
 # The city also edits old records often, so those are listed separately, not as new.
-cutoff = pd.Timestamp(datetime.now() - timedelta(days=new_days))
+cutoff = pd.Timestamp(now_chicago() - timedelta(days=new_days))
 new = shoot[shoot["date"] >= cutoff].sort_values("date", ascending=False)
 revised = shoot[(shoot["date"] < cutoff) & (shoot["updated"] >= cutoff)].sort_values("updated", ascending=False)
 
@@ -218,14 +239,21 @@ st.title("Northside Cluster: Gunshot Victims")
 st.markdown("Data: [City of Chicago, Violence Reduction - Victims of Homicides and Non-Fatal Shootings]"
             "(https://data.cityofchicago.org/Public-Safety/Violence-Reduction-Victims-of-Homicides-and-Non-Fa/gumc-mgzr)")
 latest = f"Latest incident in data: {shoot['date'].max():%b %d, %Y}." if len(shoot) else "No records for these filters."
-st.caption(f"Data pulled {pulled_at:%b %d, %Y %I:%M %p}. {latest}")
-if data_note == "backup":
-    st.warning(f"The city's data is incomplete right now (homicides only). Showing the last "
-               f"full copy, saved {pulled_at:%b %d, %Y %I:%M %p}. Cases since then may be missing.")
-elif data_note == "incomplete":
-    st.warning("The city's data is returning homicides only right now, with no non-fatal "
-               "shootings, and there's no saved full copy yet. Counts below are incomplete. "
-               "Click 'Refresh data now' in a few hours.")
+archive_note = (f" Saved archive last updated {fmt_utc(status['archive_at'])}."
+                if status["archive_at"] else "")
+st.caption(f"Data pulled {pulled_at:%b %d, %Y %I:%M %p}. {latest}{archive_note}")
+
+if status["live_error"]:
+    st.warning("Couldn't reach the city's data portal right now, so this is the saved archive"
+               + (f" from {fmt_utc(status['archive_at'])}" if status["archive_at"] else "")
+               + ". Cases since then are missing. Click 'Refresh data now' later.")
+elif status["filled"]:
+    st.warning(f"The city's live data is missing {status['filled']} case(s) it published before, "
+               "probably because it's mid-update. They're filled in from the saved archive, so the "
+               "counts below include them. Brand-new cases may still be missing until the city finishes.")
+if not status["archive_at"]:
+    st.info("No saved archive yet. Run the 'Save victim data snapshot' GitHub Action once so the "
+            "app has a copy to fall back on.")
 
 if new.empty:
     st.success(f"No new gunshot victims in the service area in the last {new_days} days.")
@@ -339,6 +367,119 @@ with right:
     by_month.index = by_month.index.strftime("%Y-%m")
     st.bar_chart(by_month)
 
+# ---------------- Year-by-year trend ----------------
+st.subheader("Year by year: before and since the conveners program")
+try:
+    hist = load_history(today.year - HISTORY_YEARS)
+except Exception as e:
+    hist = None
+    st.warning(f"Couldn't load the 5-year history: {e}")
+
+if hist is not None:
+    hpts = hist[["longitude", "latitude"]].values
+    in_cluster = np.zeros(len(hist), bool)
+    for b in boundaries:
+        if b["name"] in areas:
+            in_cluster |= Path(b["coords"]).contains_points(hpts)
+    hist["Where"] = np.where(in_cluster, "Northside Cluster", "Rest of Chicago")
+    hist["Type"] = np.where(hist["victimization_primary"].eq("HOMICIDE"), "Fatal", "Non-fatal")
+    hist["Year"] = hist["date"].dt.year
+
+    same_period = st.toggle(f"Compare the same stretch of every year (Jan 1 to {today:%b %d})",
+                            value=True,
+                            help="This year isn't over. Turn this off to see full-year totals, "
+                                 "with this year counted only so far.")
+    if same_period:
+        md = hist["date"].dt.month * 100 + hist["date"].dt.day
+        hist = hist[md <= today.month * 100 + today.day]
+
+    years = list(range(today.year - HISTORY_YEARS, today.year + 1))
+    labels = {y: str(y) for y in years}
+    if not same_period:
+        labels[today.year] = f"{today.year} (so far)"
+    order = [labels[y] for y in years]
+    pre_years = [y for y in years if y < PROGRAM_START]
+
+    counts = (hist.groupby(["Where", "Year", "Type"]).size()
+              .unstack("Type", fill_value=0)
+              .reindex(pd.MultiIndex.from_product([["Northside Cluster", "Rest of Chicago"], years],
+                                                  names=["Where", "Year"]), fill_value=0)
+              .reindex(columns=["Fatal", "Non-fatal"], fill_value=0))
+    counts["Total"] = counts["Fatal"] + counts["Non-fatal"]
+    counts = counts.reset_index()
+    counts["Label"] = counts["Year"].map(labels)
+
+    # Dashed line at the end of 2023 = start of the program
+    start_x = alt.X("Label:O", sort=order, bandPosition=1)
+    program_band = (alt.Chart(pd.DataFrame({"Label": [labels[PROGRAM_START - 1]]}))
+                    .mark_rule(color="#2e7d32", strokeDash=[6, 4], size=2)
+                    .encode(x=start_x))
+    program_text = (alt.Chart(pd.DataFrame({"Label": [labels[PROGRAM_START - 1]],
+                                            "t": ["Conveners program starts"]}))
+                    .mark_text(align="left", baseline="top", dx=12, dy=4, color="#2e7d32",
+                               fontWeight="bold")
+                    .encode(x=start_x, y=alt.value(0), text="t:N"))
+
+    cl = counts[counts["Where"] == "Northside Cluster"].melt(
+        id_vars=["Label"], value_vars=["Fatal", "Non-fatal"], var_name="Type", value_name="Victims")
+    bars = (alt.Chart(cl).mark_bar()
+            .encode(x=alt.X("Label:O", sort=order, title=None, axis=alt.Axis(labelAngle=0, labelAlign="center"),
+                          scale=alt.Scale(paddingInner=0.2)),
+                    y=alt.Y("Victims:Q", title="Gunshot victims in the cluster"),
+                    color=alt.Color("Type:N", scale=alt.Scale(domain=["Fatal", "Non-fatal"],
+                                                              range=["#c62828", "#ef6c00"]),
+                                    legend=alt.Legend(orient="top", title=None)),
+                    order=alt.Order("Type:N", sort="ascending"),
+                    tooltip=["Label:N", "Type:N", "Victims:Q"]))
+
+    # Index: each area's pre-program average (years before 2024) = 100
+    base = (counts[counts["Year"].isin(pre_years)].groupby("Where")["Total"].mean()
+            .replace(0, np.nan))
+    counts["Index"] = (counts["Total"] / counts["Where"].map(base) * 100).round(0)
+    lines = (alt.Chart(counts).mark_line(point=True)
+             .encode(x=alt.X("Label:O", sort=order, title=None, axis=alt.Axis(labelAngle=0, labelAlign="center"),
+                          scale=alt.Scale(paddingInner=0.2)),
+                     y=alt.Y("Index:Q", title=f"Victims vs. {pre_years[0]}-{pre_years[-1]} average (=100)"),
+                     color=alt.Color("Where:N", scale=alt.Scale(
+                         domain=["Northside Cluster", "Rest of Chicago"], range=["#1565c0", "#9e9e9e"]),
+                         legend=alt.Legend(orient="top", title=None)),
+                     tooltip=["Where:N", "Label:N", "Total:Q", "Index:Q"]))
+    rule100 = alt.Chart(pd.DataFrame({"y": [100]})).mark_rule(strokeDash=[4, 4], color="#666").encode(y="y:Q")
+
+    t1, t2 = st.columns(2)
+    with t1:
+        st.caption("Northside Cluster, fatal and non-fatal")
+        st.altair_chart(alt.layer(program_band, bars, program_text), width="stretch")
+    with t2:
+        st.caption("Cluster vs. rest of Chicago (100 = pre-program average)")
+        st.altair_chart(alt.layer(program_band, rule100, lines, program_text), width="stretch")
+
+    pre_c = counts[(counts["Where"] == "Northside Cluster") & counts["Year"].isin(pre_years)]["Total"].mean()
+    pre_r = counts[(counts["Where"] == "Rest of Chicago") & counts["Year"].isin(pre_years)]["Total"].mean()
+    post = counts[counts["Year"].between(PROGRAM_START, today.year - (0 if same_period else 1))]
+    post_c = post[post["Where"] == "Northside Cluster"]["Total"].mean()
+    post_r = post[post["Where"] == "Rest of Chicago"]["Total"].mean()
+    if pre_c and pre_r and not np.isnan(post_c):
+        ch_c, ch_r = (post_c / pre_c - 1) * 100, (post_r / pre_r - 1) * 100
+        st.markdown(f"**Average per year, {PROGRAM_START} on vs. {pre_years[0]}-{pre_years[-1]}:** "
+                    f"Northside Cluster {ch_c:+.0f}%, rest of Chicago {ch_r:+.0f}%. "
+                    + ("About the same change as the rest of the city." if abs(ch_c - ch_r) < 5 else
+                       "The cluster fell more than the rest of the city." if ch_c < ch_r else
+                       "The cluster fell less than the rest of the city."))
+
+    table = counts[counts["Where"] == "Northside Cluster"][["Label", "Fatal", "Non-fatal", "Total"]]
+    rest = counts[counts["Where"] == "Rest of Chicago"].set_index("Label")["Total"]
+    table = table.assign(**{"Rest of Chicago": table["Label"].map(rest)}).rename(columns={"Label": "Year"})
+    st.dataframe(table, hide_index=True, width="stretch")
+    st.caption("Dashed line = conveners program start (Jan 2024). This shows timing, not cause: "
+               "shootings dropped across Chicago in 2024-25, which is why the rest of the city is "
+               "shown for comparison. Counts are victims, not incidents, and aren't adjusted for "
+               "population. Small yearly numbers in one cluster swing a lot by chance. "
+               + ("Every year is cut to the same Jan 1 to today window so this year compares fairly. "
+                  "The city's 1-2 day lag makes this year's count slightly low."
+                  if same_period else
+                  f"{today.year} is only partly over, so its bar will keep growing."))
+
 st.subheader("Who the victims are")
 a1, a2, a3 = st.columns(3)
 with a1:
@@ -357,7 +498,8 @@ with st.expander("All records"):
 
 st.caption("Service area and convener organizations: Northside Cluster map. Victims: City of "
            "Chicago Data Portal, Violence Reduction - Victims of Homicides and Non-Fatal Shootings "
-           "(gumc-mgzr), gunshot injuries only. Police stations: City of Chicago Data Portal "
+           "(gumc-mgzr), gunshot injuries only, merged with a daily saved copy so cases don't "
+           "vanish while the city updates. Police stations: City of Chicago Data Portal "
            "(z8bn-74gv). 'Survived' means alive as of the city's last update. The city publishes "
            "with about a 1-2 day lag and moves each point about a block from the real location, "
            "so cases right on a boundary line may land on either side.")
