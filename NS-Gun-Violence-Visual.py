@@ -89,11 +89,13 @@ TEXT = {
         "recent": "10 most recent cases",
         "recent_help": "Pick a case number to zoom to it on the map. Numbers match the pins.",
         "zoom_to": "Zoom the map to case #",
+        "shade_note": "Light yellow rows = happened in the last 10 days. Scroll the list to see all.",
+        "reset_map": "Show the whole service area",
         "none": "None.",
         "search": "Search",
         "search_ph": "Type a street, area, convener, age...",
         "showing": "Showing {k} of {n}",
-        "pins": "Pins: red = fatal, gold = survived, black = selected case. Green house = Rincon "
+        "pins": "Zoom with the + / - buttons. Pins: red = fatal, gold = survived, black = selected case. Green house = Rincon "
                 "(3720 N Kedzie). Green dots = conveners. Blue stars = police stations.",
         "lyr_heat": "Heatmap", "lyr_area": "Service area", "lyr_conv": "Convener organizations",
         "lyr_police": "Police stations", "lyr_recent": "Most recent cases",
@@ -174,11 +176,13 @@ TEXT = {
         "recent_help": "Elija un número de caso para verlo en el mapa. Los números coinciden "
                        "con los marcadores.",
         "zoom_to": "Acercar el mapa al caso #",
+        "shade_note": "Filas en amarillo claro = ocurrieron en los últimos 10 días. Desplácese para ver todo.",
+        "reset_map": "Ver toda el área de servicio",
         "none": "Ninguno.",
         "search": "Buscar",
         "search_ph": "Escriba una calle, área, convocante, edad...",
         "showing": "Mostrando {k} de {n}",
-        "pins": "Marcadores: rojo = fatal, dorado = sobrevivió, negro = caso seleccionado. Casa verde "
+        "pins": "Use los botones + / - para acercar o alejar. Marcadores: rojo = fatal, dorado = sobrevivió, negro = caso seleccionado. Casa verde "
                 "= Rincon (3720 N Kedzie). Puntos verdes = convocantes. Estrellas azules = "
                 "estaciones de policía.",
         "lyr_heat": "Mapa de calor", "lyr_area": "Área de servicio",
@@ -232,12 +236,13 @@ COLS = {  # table column headers (kept short so columns stay narrow)
     "en": {"#": "#", "Date": "Date", "Block": "Block", "Area": "Service area",
            "Outcome": "Outcome", "Age": "Age", "Sex": "Sex", "Race": "Race",
            "Convener": "Nearest convener", "Conv m": "Convener (m)",
-           "Police": "Nearest police station", "Police m": "Police (m)", "Updated": "City updated"},
+           "Police": "Nearest police station", "Police m": "Police (m)", "Updated": "City updated",
+           "Victim": "Victim"},
     "es": {"#": "#", "Date": "Fecha", "Block": "Cuadra", "Area": "Área de servicio",
            "Outcome": "Resultado", "Age": "Edad", "Sex": "Sexo", "Race": "Raza",
            "Convener": "Convocante más cercano", "Conv m": "Convocante (m)",
            "Police": "Estación de policía más cercana", "Police m": "Policía (m)",
-           "Updated": "Actualizado"},
+           "Updated": "Actualizado", "Victim": "Víctima"},
 }
 RACE = {"en": {"BLK": "Black", "WWH": "White Hispanic", "WBH": "Black Hispanic", "WHI": "White",
                "API": "Asian/Pacific Islander", "I": "American Indian", "UNKNOWN": "Unknown"},
@@ -440,7 +445,8 @@ st.markdown(f"""
                   max-width:170px; overflow-wrap:break-word; }}
   .ns-table .nw {{ white-space:nowrap; }}
   .ns-table .num {{ text-align:right; white-space:nowrap; }}
-  .ns-table tr.sel td {{ background:{PALE_YELLOW}; font-weight:600; }}
+  .ns-table tr.new td {{ background:#FFF9DB; }}
+  .ns-table tr.sel td {{ background:{PALE_YELLOW}; font-weight:600; box-shadow: inset 0 2px 0 {GOLD}, inset 0 -2px 0 {GOLD}; }}
 </style>
 <div class="rincon-head"><div class="rincon-sun"></div>
   <div class="rincon-title">{html.escape(t("title"))}</div></div>
@@ -448,11 +454,12 @@ st.markdown(f"""
 """, unsafe_allow_html=True)
 
 
-def table(df, key, search=False, max_height=None, highlight=None):
+def table(df, key, search=False, max_height=None, highlight=None, shade=()):
     """HTML table with narrow, wrapping columns (Streamlit's own grid can't wrap text).
 
     search: show a search box above the table that's always visible.
-    highlight: row position to shade (the case selected on the map).
+    highlight: row position to mark strongly (the case selected on the map).
+    shade: row positions to tint light yellow (recent cases).
     """
     if search:
         q = st.text_input(t("search"), key=f"{key}_q", placeholder=t("search_ph"))
@@ -478,12 +485,18 @@ def table(df, key, search=False, max_height=None, highlight=None):
                    for k in df.columns)
     rows = []
     for pos, (_, r) in enumerate(df.iterrows()):
-        cls = ' class="sel"' if pos == highlight else ""
+        cls = ' class="sel"' if pos == highlight else (' class="new"' if pos in shade else "")
         cells = "".join(cell(k, r[k]) for k in df.columns)
         rows.append(f"<tr{cls}>{cells}</tr>")
     style = f"max-height:{max_height}px;" if max_height else ""
     st.markdown(f'<div class="ns-table" style="{style}"><table><thead><tr>{head}</tr></thead>'
                 f'<tbody>{"".join(rows)}</tbody></table></div>', unsafe_allow_html=True)
+
+
+def reset_map():
+    """Back to the whole service area: clear the picked case and redraw the map."""
+    st.session_state["case_pick"] = None
+    st.session_state["map_reset"] = st.session_state.get("map_reset", 0) + 1
 
 
 def display_frame(df, with_updated=False):
@@ -586,78 +599,97 @@ c4.metric(t("m_new", n=new_days), len(new))
 
 # ---------------- Most recent cases (click a row to find it on the map) ----------------
 st.subheader(t("recent"))
-st.caption(t("recent_help"))
+list_col, map_col = st.columns([5, 6], gap="medium")
 recent = shoot.sort_values("date", ascending=False).head(max(10, len(new))).reset_index(drop=True)
 selected = None
-if recent.empty:
-    st.write(t("none"))
-else:
-    rec = display_frame(recent)
-    rec.insert(0, "#", range(1, len(recent) + 1))
-    pick = st.pills(t("zoom_to"), [str(n) for n in rec["#"]], key="case_pick")
-    selected = int(pick) - 1 if pick else None
-    table(rec, key="recent_table", highlight=selected)
+with list_col:
+    st.caption(t("recent_help"))
+    if recent.empty:
+        st.write(t("none"))
+    else:
+        rec = display_frame(recent)
+        # Short version for the side-by-side list: victim details in one column
+        rec = pd.DataFrame({"Date": rec["Date"], "Block": rec["Block"], "Area": rec["Area"],
+                            "Outcome": rec["Outcome"],
+                            "Victim": rec["Age"] + ", " + rec["Sex"] + ", " + rec["Race"],
+                            "Convener": rec["Convener"] + " (" + rec["Conv m"].astype(str) + " m)"})
+        rec.insert(0, "#", range(1, len(recent) + 1))
+        pick = st.pills(t("zoom_to"), [str(n) for n in rec["#"]], key="case_pick")
+        selected = int(pick) - 1 if pick else None
+        last10 = recent["date"] >= pd.Timestamp(now_chicago() - timedelta(days=10))
+        table(rec, key="recent_table", highlight=selected, max_height=520,
+              shade=set(np.flatnonzero(last10.values)))
+        st.caption(t("shade_note"))
 
-# ---------------- Map ----------------
-pad = 0.03   # about 2 miles of room around the service area
-bounds = [[bbox[1] - pad, bbox[0] - pad], [bbox[3] + pad, bbox[2] + pad]]
-if selected is not None:
-    center, zoom = [recent.loc[selected, "latitude"], recent.loc[selected, "longitude"]], 16
-else:
-    center, zoom = [all_xy[:, 1].mean(), all_xy[:, 0].mean()], 12
-m = folium.Map(location=center, zoom_start=zoom, tiles="OpenStreetMap",
-               min_zoom=11, max_bounds=True,
-               min_lat=bounds[0][0], max_lat=bounds[1][0],
-               min_lon=bounds[0][1], max_lon=bounds[1][1])
-if len(shoot):
-    HeatMap(shoot[["latitude", "longitude"]].values.tolist(), radius=14, blur=18,
-            name=t("lyr_heat")).add_to(m)
+with map_col:
+    # ---------------- Map ----------------
+    # Map can't be zoomed with the mouse wheel (too easy to do by accident). Use the +/- buttons.
+    # It also can't be zoomed out or dragged far past the service area.
+    pad = 0.02   # about a mile of room around the service area
+    limits = [[bbox[1] - pad, bbox[0] - pad], [bbox[3] + pad, bbox[2] + pad]]
+    sel_areas = [b for b in boundaries if b["name"] in areas] or boundaries
+    sel_xy = np.array([xy for b in sel_areas for xy in b["coords"]])
+    if selected is not None:
+        center, zoom = [recent.loc[selected, "latitude"], recent.loc[selected, "longitude"]], 15
+    else:
+        center = [(sel_xy[:, 1].min() + sel_xy[:, 1].max()) / 2,
+                  (sel_xy[:, 0].min() + sel_xy[:, 0].max()) / 2]
+        zoom = 12   # whole cluster, close in
+    m = folium.Map(location=center, zoom_start=zoom, tiles="OpenStreetMap",
+                   min_zoom=11, max_bounds=True, scrollWheelZoom=False,
+                   zoomSnap=0.25, zoomDelta=0.5,   # finer steps so the default view fits snugly
+                   min_lat=limits[0][0], max_lat=limits[1][0],
+                   min_lon=limits[0][1], max_lon=limits[1][1])
+    if len(shoot):
+        HeatMap(shoot[["latitude", "longitude"]].values.tolist(), radius=14, blur=18,
+                name=t("lyr_heat")).add_to(m)
 
-fg_b = folium.FeatureGroup(name=t("lyr_area"))
-for b in boundaries:
-    if b["name"] in areas:
-        folium.Polygon([(lat, lon) for lon, lat in b["coords"]], color=DARK_GREEN, weight=1.5,
-                       fill=False, tooltip=b["name"]).add_to(fg_b)
-fg_b.add_to(m)
+    fg_b = folium.FeatureGroup(name=t("lyr_area"))
+    for b in boundaries:
+        if b["name"] in areas:
+            folium.Polygon([(lat, lon) for lon, lat in b["coords"]], color=DARK_GREEN, weight=1.5,
+                           fill=False, tooltip=b["name"]).add_to(fg_b)
+    fg_b.add_to(m)
 
-fg_c = folium.FeatureGroup(name=t("lyr_conv"))
-for _, a in conveners.iterrows():
-    folium.CircleMarker([a["lat"], a["lon"]], radius=6, weight=1, color=GREEN, fill=True,
-                        fill_opacity=0.9, tooltip=f"{t('convener')}: {a['Name']}").add_to(fg_c)
-fg_c.add_to(m)
+    fg_c = folium.FeatureGroup(name=t("lyr_conv"))
+    for _, a in conveners.iterrows():
+        folium.CircleMarker([a["lat"], a["lon"]], radius=6, weight=1, color=GREEN, fill=True,
+                            fill_opacity=0.9, tooltip=f"{t('convener')}: {a['Name']}").add_to(fg_c)
+    fg_c.add_to(m)
 
-fg_p = folium.FeatureGroup(name=t("lyr_police"))
-for _, p in police.iterrows():
-    folium.Marker([p["lat"], p["lon"]], icon=folium.Icon(color="blue", icon="star"),
-                  tooltip=f"CPD {p['Name']}, {p['address']}").add_to(fg_p)
-fg_p.add_to(m)
+    fg_p = folium.FeatureGroup(name=t("lyr_police"))
+    for _, p in police.iterrows():
+        folium.Marker([p["lat"], p["lon"]], icon=folium.Icon(color="blue", icon="star"),
+                      tooltip=f"CPD {p['Name']}, {p['address']}").add_to(fg_p)
+    fg_p.add_to(m)
 
-folium.Marker([OFFICE["lat"], OFFICE["lon"]], tooltip=OFFICE["name"],
-              icon=folium.Icon(color="green", icon="home")).add_to(m)
+    folium.Marker([OFFICE["lat"], OFFICE["lon"]], tooltip=OFFICE["name"],
+                  icon=folium.Icon(color="green", icon="home")).add_to(m)
 
-fg_r = folium.FeatureGroup(name=t("lyr_recent"))
-for i, s in recent.iterrows():
-    outcome = t("fatal") if s["fatal"] else ("Sobrevivió" if LANG == "es" else "Survived")
-    info = (f"<b>#{i + 1} {fmt_date(s['date'], True)}</b><br>{s['block']}<br>"
-            f"{s['Service area']} | {outcome}<br>{s['Age group']} {s['Sex']}, {s['Race']}<br>"
-            f"{t('m_from', m=s['Meters to convener'], p=s['Nearest convener'])}<br>"
-            f"{t('police')}: {s['Nearest police station']}")
-    is_sel = i == selected
-    color = "#000000" if is_sel else (FATAL if s["fatal"] else "#B8860B")
-    folium.Marker(
-        [s["latitude"], s["longitude"]],
-        icon=BeautifyIcon(icon_shape="marker", number=i + 1, border_color=color,
-                          text_color=color, border_width=3 if is_sel else 2),
-        tooltip=f"#{i + 1} {fmt_day(s['date'])} | {s['block']} | {outcome}",
-        popup=folium.Popup(info, max_width=260, show=is_sel),
-        z_index_offset=1000 if is_sel else 0,
-    ).add_to(fg_r)
-fg_r.add_to(m)
+    fg_r = folium.FeatureGroup(name=t("lyr_recent"))
+    for i, s in recent.iterrows():
+        outcome = t("fatal") if s["fatal"] else ("Sobrevivió" if LANG == "es" else "Survived")
+        info = (f"<b>#{i + 1} {fmt_date(s['date'], True)}</b><br>{s['block']}<br>"
+                f"{s['Service area']} | {outcome}<br>{s['Age group']} {s['Sex']}, {s['Race']}<br>"
+                f"{t('m_from', m=s['Meters to convener'], p=s['Nearest convener'])}<br>"
+                f"{t('police')}: {s['Nearest police station']}")
+        is_sel = i == selected
+        color = "#000000" if is_sel else (FATAL if s["fatal"] else "#B8860B")
+        folium.Marker(
+            [s["latitude"], s["longitude"]],
+            icon=BeautifyIcon(icon_shape="marker", number=i + 1, border_color=color,
+                              text_color=color, border_width=3 if is_sel else 2),
+            tooltip=f"#{i + 1} {fmt_day(s['date'])} | {s['block']} | {outcome}",
+            popup=folium.Popup(info, max_width=260, show=is_sel),
+            z_index_offset=1000 if is_sel else 0,
+        ).add_to(fg_r)
+    fg_r.add_to(m)
 
-folium.LayerControl(collapsed=True).add_to(m)
-st_folium(m, height=620, use_container_width=True, returned_objects=[],
-          key=f"map_{selected}_{LANG}")
-st.caption(t("pins"))
+    folium.LayerControl(collapsed=True).add_to(m)
+    st_folium(m, height=600, use_container_width=True, returned_objects=[],
+              key=f"map_{selected}_{LANG}_{st.session_state.get('map_reset', 0)}")
+    st.button(t("reset_map"), on_click=reset_map, icon=":material/zoom_out_map:")
+    st.caption(t("pins"))
 
 # ---------------- Tables + charts ----------------
 with st.expander(t("revised", n=new_days, k=len(revised))):
@@ -794,11 +826,6 @@ if hist is not None:
     st.markdown(f"**{t('slope_title')}**")
     st.dataframe(pd.DataFrame(slope_rows), hide_index=True, width="stretch")
 
-    yt = counts[counts["Where"] == CL][["Label", FT, NF, "Total"]]
-    rest = counts[counts["Where"] == RS].set_index("Label")["Total"]
-    yt = yt.assign(**{RS: yt["Label"].map(rest)}).rename(
-        columns={"Label": t("c_year"), "Total": t("c_total")})
-    st.dataframe(yt, hide_index=True, width="stretch")
     st.caption(t("trend_note", p=PROGRAM_START, a=pre_years[0], b=pre_years[-1])
                + (t("trend_same", d=fmt_day(today)) if same_period else t("trend_full", y=today.year)))
 
